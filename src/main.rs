@@ -1,19 +1,37 @@
-use std::{env, error::Error};
+use std::path::Path;
+use std::{env, error::Error, net::SocketAddr};
 
 use chalotrace::{app, connect_database};
 use tokio::net::TcpListener;
+use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    if Path::new(".env").is_file() {
+        dotenvy::dotenv()?;
+    }
+
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    let admin_token = env::var("CHALOTRACE_ADMIN_TOKEN").map_err(|_| {
+        "CHALOTRACE_ADMIN_TOKEN must be set to a random secret of at least 32 bytes"
+    })?;
+    if admin_token.len() < 32 {
+        return Err("CHALOTRACE_ADMIN_TOKEN must be at least 32 bytes".into());
+    }
+
     let database_url =
         env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite://chalo_trace.db?mode=rwc".to_owned());
     let pool = connect_database(&database_url).await?;
 
-    let address = env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_owned());
+    let address: SocketAddr = env::var("BIND_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:8080".to_owned())
+        .parse()?;
     let listener = TcpListener::bind(&address).await?;
-    println!("ChaloTrace listening on {address}");
+    tracing::info!(%address, "ChaloTrace listening");
 
-    axum::serve(listener, app(pool))
+    axum::serve(listener, app(pool, admin_token))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
