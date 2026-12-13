@@ -3,3 +3,7 @@
 /chalo_trace.db-shm
 /chalo_trace.db-wal
 .env
+*.key
+*.pem
+*.p12
+*.pfx

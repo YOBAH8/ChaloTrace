@@ -23,7 +23,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let database_url =
         env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite://chalo_trace.db?mode=rwc".to_owned());
-    let pool = connect_database(&database_url).await?;
+    let database = connect_database(&database_url).await?;
 
     let address: SocketAddr = env::var("BIND_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:8080".to_owned())
@@ -31,7 +31,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind(&address).await?;
     tracing::info!(%address, "ChaloTrace listening");
 
-    axum::serve(listener, app(pool, admin_token))
+    axum::serve(listener, app(database, admin_token))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())

@@ -1,4 +1,8 @@
-use std::{str::FromStr, time::Duration};
+use std::{
+    path::Path as FsPath,
+    str::FromStr,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use axum::{
     body::Bytes,
@@ -14,8 +18,9 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-    Row, SqlitePool,
+    any::{AnyConnectOptions, AnyPoolOptions},
+    migrate::Migrator,
+    AnyPool, Row,
 };
 use subtle::ConstantTimeEq;
 use tower_http::{timeout::TimeoutLayer, trace::TraceLayer};
@@ -26,15 +31,27 @@ pub mod proto {
 
 pub mod client;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DatabaseKind {
+    Sqlite,
+    Postgres,
+}
+
+#[derive(Clone)]
+pub struct LedgerDatabase {
+    pool: AnyPool,
+    kind: DatabaseKind,
+}
+
 #[derive(Clone)]
 struct AppState {
-    pool: SqlitePool,
+    database: LedgerDatabase,
     admin_token: String,
 }
 
-pub fn app(pool: SqlitePool, admin_token: impl Into<String>) -> Router {
+pub fn app(database: LedgerDatabase, admin_token: impl Into<String>) -> Router {
     let state = AppState {
-        pool,
+        database,
         admin_token: admin_token.into(),
     };
 
@@ -45,9 +62,19 @@ pub fn app(pool: SqlitePool, admin_token: impl Into<String>) -> Router {
         .route("/api/v1/verify/{batch_id}", get(verify_batch))
         .route("/api/v1/admin/signers", post(register_signer))
         .route("/api/v1/admin/signers/{public_key}", delete(revoke_signer))
+        .route("/api/v1/admin/attestors", post(register_attestor))
+        .route(
+            "/api/v1/admin/attestors/{public_key}",
+            delete(revoke_attestor),
+        )
         .route(
             "/api/v1/admin/batches/{batch_id}/signers",
             post(grant_batch_signer),
+        )
+        .route("/api/v1/attestations", post(append_attestation))
+        .route(
+            "/api/v1/batches/{batch_id}/attestations",
+            get(list_attestations),
         )
         .layer(TraceLayer::new_for_http())
         .layer(TimeoutLayer::with_status_code(
@@ -58,20 +85,115 @@ pub fn app(pool: SqlitePool, admin_token: impl Into<String>) -> Router {
         .with_state(state)
 }
 
-pub async fn connect_database(url: &str) -> Result<SqlitePool, sqlx::Error> {
-    let options = SqliteConnectOptions::from_str(url)?
-        .create_if_missing(true)
-        .foreign_keys(true)
-        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-        .busy_timeout(Duration::from_secs(5));
+pub async fn connect_database(url: &str) -> Result<LedgerDatabase, sqlx::Error> {
+    sqlx::any::install_default_drivers();
+    let options = AnyConnectOptions::from_str(url)?;
+    let kind = match options.database_url.scheme() {
+        "sqlite" => DatabaseKind::Sqlite,
+        "postgres" | "postgresql" => DatabaseKind::Postgres,
+        _ => {
+            return Err(sqlx::Error::Configuration(
+                format!(
+                    "unsupported database URL scheme: {}",
+                    options.database_url.scheme()
+                )
+                .into(),
+            ));
+        }
+    };
 
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
+    let max_connections = match kind {
+        DatabaseKind::Sqlite => 1,
+        DatabaseKind::Postgres => 10,
+    };
+    let pool = AnyPoolOptions::new()
+        .max_connections(max_connections)
+        .acquire_timeout(Duration::from_secs(10))
+        .after_connect(move |connection, _metadata| {
+            Box::pin(async move {
+                if kind == DatabaseKind::Sqlite {
+                    sqlx::query("PRAGMA foreign_keys = ON")
+                        .execute(&mut *connection)
+                        .await?;
+                    sqlx::query("PRAGMA journal_mode = WAL")
+                        .execute(&mut *connection)
+                        .await?;
+                    sqlx::query("PRAGMA busy_timeout = 5000")
+                        .execute(&mut *connection)
+                        .await?;
+                }
+                Ok(())
+            })
+        })
         .connect_with(options)
         .await?;
 
-    sqlx::migrate!("./migrations").run(&pool).await?;
-    Ok(pool)
+    static SQLITE_MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    static POSTGRES_MIGRATOR: Migrator = sqlx::migrate!("./migrations/postgres");
+    match kind {
+        DatabaseKind::Sqlite => SQLITE_MIGRATOR.run(&pool).await?,
+        DatabaseKind::Postgres => POSTGRES_MIGRATOR.run(&pool).await?,
+    }
+
+    Ok(LedgerDatabase { pool, kind })
+}
+
+impl LedgerDatabase {
+    pub fn is_postgres(&self) -> bool {
+        self.kind == DatabaseKind::Postgres
+    }
+
+    pub async fn backup_sqlite(&self, destination: &FsPath) -> Result<(), sqlx::Error> {
+        if self.kind != DatabaseKind::Sqlite {
+            return Err(sqlx::Error::Configuration(
+                "VACUUM INTO backup is only available for SQLite".into(),
+            ));
+        }
+        let database_file: Option<String> =
+            sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+                .fetch_optional(&self.pool)
+                .await?;
+        if database_file.as_deref().is_none_or(str::is_empty) {
+            return Err(sqlx::Error::Configuration(
+                "VACUUM INTO backup requires a file-backed SQLite database".into(),
+            ));
+        }
+        let destination_str = destination.to_str().ok_or_else(|| {
+            sqlx::Error::Configuration("SQLite backup path must be valid UTF-8".into())
+        })?;
+        if destination_str.contains('\0') {
+            return Err(sqlx::Error::Configuration(
+                "SQLite backup path cannot contain a NUL byte".into(),
+            ));
+        }
+        let escaped_destination = destination_str.replace('\'', "''");
+        let query = format!("VACUUM INTO '{escaped_destination}'");
+        sqlx::query(&query).execute(&self.pool).await?;
+        Ok(())
+    }
+}
+
+impl DatabaseKind {
+    fn placeholder(self, index: usize) -> String {
+        match self {
+            Self::Sqlite => "?".to_owned(),
+            Self::Postgres => format!("${index}"),
+        }
+    }
+
+    fn placeholders(self, count: usize) -> String {
+        (1..=count)
+            .map(|index| self.placeholder(index))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn active_value(self) -> &'static str {
+        match self {
+            Self::Sqlite => "1",
+            Self::Postgres => "TRUE",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -114,7 +236,9 @@ async fn health() -> &'static str {
 }
 
 async fn readiness(State(state): State<AppState>) -> Result<&'static str, ApiError> {
-    sqlx::query("SELECT 1").execute(&state.pool).await?;
+    sqlx::query("SELECT 1")
+        .execute(&state.database.pool)
+        .await?;
     Ok("ready")
 }
 
@@ -186,12 +310,15 @@ async fn register_signer(
         ));
     }
     let public_key = hex::encode(key_bytes);
-    let result =
-        sqlx::query("INSERT OR IGNORE INTO trusted_signers (public_key, label) VALUES (?, ?)")
-            .bind(&public_key)
-            .bind(registration.label.trim())
-            .execute(&state.pool)
-            .await?;
+    let query = format!(
+        "INSERT INTO trusted_signers (public_key, label) VALUES ({}) ON CONFLICT DO NOTHING",
+        state.database.kind.placeholders(2)
+    );
+    let result = sqlx::query(&query)
+        .bind(&public_key)
+        .bind(registration.label.trim())
+        .execute(&state.database.pool)
+        .await?;
 
     if result.rows_affected() == 0 {
         return Err(ApiError::new(
@@ -213,12 +340,81 @@ async fn revoke_signer(
 ) -> Result<StatusCode, ApiError> {
     require_admin(&headers, &state)?;
     let key_bytes = decode_public_key(&public_key)?;
-    let result = sqlx::query("UPDATE trusted_signers SET active = 0 WHERE public_key = ?")
+    let query = format!(
+        "UPDATE trusted_signers SET active = {} WHERE public_key = {}",
+        match state.database.kind {
+            DatabaseKind::Sqlite => "0",
+            DatabaseKind::Postgres => "FALSE",
+        },
+        state.database.kind.placeholder(1)
+    );
+    let result = sqlx::query(&query)
         .bind(hex::encode(key_bytes))
-        .execute(&state.pool)
+        .execute(&state.database.pool)
         .await?;
     if result.rows_affected() == 0 {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "signer not found"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn register_attestor(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(registration): Json<SignerRegistration>,
+) -> Result<Response, ApiError> {
+    require_admin(&headers, &state)?;
+    let key_bytes = decode_public_key(&registration.public_key)?;
+    if registration.label.trim().is_empty() || registration.label.len() > 128 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "label must contain 1-128 bytes",
+        ));
+    }
+    let public_key = hex::encode(key_bytes);
+    let query = format!(
+        "INSERT INTO trusted_attestors (public_key, label) VALUES ({}) ON CONFLICT DO NOTHING",
+        state.database.kind.placeholders(2)
+    );
+    let result = sqlx::query(&query)
+        .bind(&public_key)
+        .bind(registration.label.trim())
+        .execute(&state.database.pool)
+        .await?;
+    if result.rows_affected() == 0 {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "attestor is already registered; revoked keys cannot be re-enrolled",
+        ));
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "public_key": public_key })),
+    )
+        .into_response())
+}
+
+async fn revoke_attestor(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(public_key): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&headers, &state)?;
+    let key_bytes = decode_public_key(&public_key)?;
+    let query = format!(
+        "UPDATE trusted_attestors SET active = {} WHERE public_key = {}",
+        match state.database.kind {
+            DatabaseKind::Sqlite => "0",
+            DatabaseKind::Postgres => "FALSE",
+        },
+        state.database.kind.placeholder(1)
+    );
+    let result = sqlx::query(&query)
+        .bind(hex::encode(key_bytes))
+        .execute(&state.database.pool)
+        .await?;
+    if result.rows_affected() == 0 {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "attestor not found"));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -233,8 +429,12 @@ async fn grant_batch_signer(
     validate_batch_id(&batch_id)?;
     let signer_key = hex::encode(decode_public_key(&grant.public_key)?);
 
-    let mut tx = state.pool.begin().await?;
-    let batch_exists = sqlx::query("SELECT 1 FROM batches WHERE batch_id = ?")
+    let mut tx = state.database.pool.begin().await?;
+    let batch_exists_query = format!(
+        "SELECT 1 FROM batches WHERE batch_id = {}",
+        state.database.kind.placeholder(1)
+    );
+    let batch_exists = sqlx::query(&batch_exists_query)
         .bind(&batch_id)
         .fetch_optional(&mut *tx)
         .await?
@@ -243,12 +443,16 @@ async fn grant_batch_signer(
         return Err(ApiError::new(StatusCode::NOT_FOUND, "batch not found"));
     }
 
-    let signer_active =
-        sqlx::query("SELECT 1 FROM trusted_signers WHERE public_key = ? AND active = 1")
-            .bind(&signer_key)
-            .fetch_optional(&mut *tx)
-            .await?
-            .is_some();
+    let signer_active_query = format!(
+        "SELECT 1 FROM trusted_signers WHERE public_key = {} AND active = {}",
+        state.database.kind.placeholder(1),
+        state.database.kind.active_value()
+    );
+    let signer_active = sqlx::query(&signer_active_query)
+        .bind(&signer_key)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
     if !signer_active {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -256,7 +460,11 @@ async fn grant_batch_signer(
         ));
     }
 
-    sqlx::query("INSERT OR IGNORE INTO batch_signers (batch_id, public_key) VALUES (?, ?)")
+    let insert_grant = format!(
+        "INSERT INTO batch_signers (batch_id, public_key) VALUES ({}) ON CONFLICT DO NOTHING",
+        state.database.kind.placeholders(2)
+    );
+    sqlx::query(&insert_grant)
         .bind(batch_id)
         .bind(signer_key)
         .execute(&mut *tx)
@@ -295,13 +503,17 @@ async fn append_checkpoint(
     }
 
     let signer_key = hex::encode(&checkpoint.signer_public_key);
-    let mut tx = state.pool.begin().await?;
-    let signer_active =
-        sqlx::query("SELECT 1 FROM trusted_signers WHERE public_key = ? AND active = 1")
-            .bind(&signer_key)
-            .fetch_optional(&mut *tx)
-            .await?
-            .is_some();
+    let mut tx = state.database.pool.begin().await?;
+    let signer_active_query = format!(
+        "SELECT 1 FROM trusted_signers WHERE public_key = {} AND active = {}",
+        state.database.kind.placeholder(1),
+        state.database.kind.active_value()
+    );
+    let signer_active = sqlx::query(&signer_active_query)
+        .bind(&signer_key)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
     if !signer_active {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -309,27 +521,35 @@ async fn append_checkpoint(
         ));
     }
 
-    let batch_exists = sqlx::query("SELECT 1 FROM batches WHERE batch_id = ?")
+    let batch_query = format!(
+        "SELECT 1 FROM batches WHERE batch_id = {}",
+        state.database.kind.placeholder(1)
+    );
+    let batch_exists = sqlx::query(&batch_query)
         .bind(&checkpoint.batch_id)
         .fetch_optional(&mut *tx)
         .await?
         .is_some();
 
-    if batch_exists {
-        let signer_granted =
-            sqlx::query("SELECT 1 FROM batch_signers WHERE batch_id = ? AND public_key = ?")
-                .bind(&checkpoint.batch_id)
-                .bind(&signer_key)
-                .fetch_optional(&mut *tx)
-                .await?
-                .is_some();
+    if batch_exists && checkpoint.sequence > 0 {
+        let signer_granted_query = format!(
+            "SELECT 1 FROM batch_signers WHERE batch_id = {} AND public_key = {}",
+            state.database.kind.placeholder(1),
+            state.database.kind.placeholder(2)
+        );
+        let signer_granted = sqlx::query(&signer_granted_query)
+            .bind(&checkpoint.batch_id)
+            .bind(&signer_key)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
         if !signer_granted {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
                 "signer is not authorized for this batch",
             ));
         }
-    } else if checkpoint.sequence != 0 || !checkpoint.previous_hash.is_empty() {
+    } else if checkpoint.sequence != 0 {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "first checkpoint must have sequence 0 and an empty previous_hash",
@@ -338,13 +558,16 @@ async fn append_checkpoint(
 
     let encoded = checkpoint.encode_to_vec();
     let event_hash = hex::encode(Sha256::digest(&encoded));
-    let existing = sqlx::query(
-        "SELECT checkpoint, event_hash FROM checkpoints WHERE batch_id = ? AND sequence = ?",
-    )
-    .bind(&checkpoint.batch_id)
-    .bind(checkpoint.sequence)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let existing_query = format!(
+        "SELECT checkpoint, event_hash FROM checkpoints WHERE batch_id = {} AND sequence = {}",
+        state.database.kind.placeholder(1),
+        state.database.kind.placeholder(2)
+    );
+    let existing = sqlx::query(&existing_query)
+        .bind(&checkpoint.batch_id)
+        .bind(checkpoint.sequence)
+        .fetch_optional(&mut *tx)
+        .await?;
     if let Some(row) = existing {
         let old_encoded: Vec<u8> = row.try_get("checkpoint").map_err(ApiError::from)?;
         let old_hash: String = row.try_get("event_hash").map_err(ApiError::from)?;
@@ -362,58 +585,110 @@ async fn append_checkpoint(
         ));
     }
 
-    if checkpoint.sequence == 0 {
-        let result =
-            sqlx::query("INSERT OR IGNORE INTO batches (batch_id, owner_public_key) VALUES (?, ?)")
-                .bind(&checkpoint.batch_id)
-                .bind(&signer_key)
-                .execute(&mut *tx)
-                .await?;
+    let expected_head_sequence = if checkpoint.sequence == 0 {
+        if batch_exists {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "batch already has a genesis checkpoint",
+            ));
+        }
+        let insert_batch = format!(
+            "INSERT INTO batches (batch_id, owner_public_key, head_sequence, head_hash) VALUES ({}, {}, -1, '') ON CONFLICT DO NOTHING",
+            state.database.kind.placeholder(1),
+            state.database.kind.placeholder(2)
+        );
+        let result = sqlx::query(&insert_batch)
+            .bind(&checkpoint.batch_id)
+            .bind(&signer_key)
+            .execute(&mut *tx)
+            .await?;
         if result.rows_affected() == 0 {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "batch was created concurrently; retry using its current head",
             ));
         }
-        sqlx::query("INSERT INTO batch_signers (batch_id, public_key) VALUES (?, ?)")
+        let insert_owner = format!(
+            "INSERT INTO batch_signers (batch_id, public_key) VALUES ({})",
+            state.database.kind.placeholders(2)
+        );
+        sqlx::query(&insert_owner)
             .bind(&checkpoint.batch_id)
             .bind(&signer_key)
             .execute(&mut *tx)
             .await?;
+        -1
     } else {
-        let latest = sqlx::query(
-            "SELECT sequence, event_hash FROM checkpoints WHERE batch_id = ? ORDER BY sequence DESC LIMIT 1",
-        )
-        .bind(&checkpoint.batch_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(row) = latest else {
+        if !batch_exists {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
-                "batch has no checkpoint history",
+                "batch does not exist; the first checkpoint must have sequence 0",
+            ));
+        }
+        let suffix = if state.database.kind == DatabaseKind::Postgres {
+            " FOR UPDATE"
+        } else {
+            ""
+        };
+        let head_query = format!(
+            "SELECT head_sequence, head_hash FROM batches WHERE batch_id = {}{}",
+            state.database.kind.placeholder(1),
+            suffix
+        );
+        let row = sqlx::query(&head_query)
+            .bind(&checkpoint.batch_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let latest_sequence: i64 = row.try_get("head_sequence").map_err(ApiError::from)?;
+        let latest_hash: String = row.try_get("head_hash").map_err(ApiError::from)?;
+        let Some(next_sequence) = latest_sequence.checked_add(1) else {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "batch sequence is exhausted",
             ));
         };
-        let latest_sequence: i64 = row.try_get("sequence").map_err(ApiError::from)?;
-        let latest_hash: String = row.try_get("event_hash").map_err(ApiError::from)?;
-        if checkpoint.sequence != latest_sequence.saturating_add(1)
-            || checkpoint.previous_hash != latest_hash
-        {
+        if checkpoint.sequence != next_sequence || checkpoint.previous_hash != latest_hash {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "checkpoint sequence or previous_hash does not match the ledger head",
             ));
         }
+        latest_sequence
+    };
+
+    let insert_checkpoint = format!(
+        "INSERT INTO checkpoints (batch_id, sequence, checkpoint, event_hash) VALUES ({})",
+        state.database.kind.placeholders(4)
+    );
+    sqlx::query(&insert_checkpoint)
+        .bind(&checkpoint.batch_id)
+        .bind(checkpoint.sequence)
+        .bind(encoded)
+        .bind(&event_hash)
+        .execute(&mut *tx)
+        .await?;
+
+    let update_head = format!(
+        "UPDATE batches SET head_sequence = {}, head_hash = {} WHERE batch_id = {} AND head_sequence = {}",
+        state.database.kind.placeholder(1),
+        state.database.kind.placeholder(2),
+        state.database.kind.placeholder(3),
+        state.database.kind.placeholder(4)
+    );
+    let updated = sqlx::query(&update_head)
+        .bind(checkpoint.sequence)
+        .bind(&event_hash)
+        .bind(&checkpoint.batch_id)
+        .bind(expected_head_sequence)
+        .execute(&mut *tx)
+        .await?;
+    if updated.rows_affected() != 1 {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "batch head changed concurrently; retry using the current head",
+        ));
     }
 
-    sqlx::query(
-        "INSERT INTO checkpoints (batch_id, sequence, checkpoint, event_hash) VALUES (?, ?, ?, ?)",
-    )
-    .bind(&checkpoint.batch_id)
-    .bind(checkpoint.sequence)
-    .bind(encoded)
-    .bind(&event_hash)
-    .execute(&mut *tx)
-    .await?;
     tx.commit().await?;
 
     Ok(checkpoint_response(
@@ -516,6 +791,336 @@ fn verify_signature(checkpoint: &proto::Checkpoint) -> bool {
         .is_ok()
 }
 
+pub fn attestation_signing_payload(
+    attestation: &proto::BatchAttestation,
+) -> proto::BatchAttestationSigningPayload {
+    proto::BatchAttestationSigningPayload {
+        batch_id: attestation.batch_id.clone(),
+        claim_type: attestation.claim_type.clone(),
+        claim_value: attestation.claim_value.clone(),
+        evidence_sha256: attestation.evidence_sha256.clone(),
+        evidence_uri: attestation.evidence_uri.clone(),
+        issued_at_unix: attestation.issued_at_unix,
+        expires_at_unix: attestation.expires_at_unix,
+        issuer_public_key: attestation.issuer_public_key.clone(),
+    }
+}
+
+pub fn sign_attestation(attestation: &mut proto::BatchAttestation, signing_key: &SigningKey) {
+    attestation.issuer_public_key = signing_key.verifying_key().to_bytes().to_vec();
+    attestation.signature = signing_key
+        .sign(&attestation_signing_payload(attestation).encode_to_vec())
+        .to_bytes()
+        .to_vec();
+}
+
+fn validate_attestation(attestation: &proto::BatchAttestation) -> Result<(), ApiError> {
+    validate_batch_id(&attestation.batch_id)?;
+    let valid_claim_type = !attestation.claim_type.is_empty()
+        && attestation.claim_type.len() <= 64
+        && attestation
+            .claim_type
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    let evidence_hash = hex::decode(&attestation.evidence_sha256)
+        .map(|bytes| bytes.len() == 32 && hex::encode(bytes) == attestation.evidence_sha256)
+        .unwrap_or(false);
+    let evidence_uri_valid = attestation.evidence_uri.is_empty()
+        || reqwest::Url::parse(&attestation.evidence_uri)
+            .map(|url| url.scheme() == "https" && url.host().is_some())
+            .unwrap_or(false);
+
+    if !valid_claim_type
+        || attestation.claim_value.trim().is_empty()
+        || attestation.claim_value.len() > 512
+        || !evidence_hash
+        || attestation.evidence_uri.len() > 512
+        || !evidence_uri_valid
+        || attestation.issued_at_unix <= 0
+        || attestation.expires_at_unix <= attestation.issued_at_unix
+        || attestation.issuer_public_key.len() != 32
+        || attestation.signature.len() != 64
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "attestation fields are invalid",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_attestation_signature(attestation: &proto::BatchAttestation) -> bool {
+    let Ok(key_bytes) = <[u8; 32]>::try_from(attestation.issuer_public_key.as_slice()) else {
+        return false;
+    };
+    let Ok(key) = VerifyingKey::from_bytes(&key_bytes) else {
+        return false;
+    };
+    let Ok(signature) = Signature::from_slice(&attestation.signature) else {
+        return false;
+    };
+    key.verify(
+        &attestation_signing_payload(attestation).encode_to_vec(),
+        &signature,
+    )
+    .is_ok()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AttestationQuery {
+    pub after: Option<String>,
+    pub limit: Option<u16>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AttestationPage {
+    pub batch_id: String,
+    pub attestations: Vec<VerifiedAttestation>,
+    pub next_after_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct VerifiedAttestation {
+    pub attestation_id: String,
+    pub claim_type: String,
+    pub claim_value: String,
+    pub issuer_label: String,
+    pub issuer_public_key: String,
+    pub evidence_sha256: String,
+    pub evidence_uri: String,
+    pub issued_at_unix: i64,
+    pub expires_at_unix: i64,
+    pub signature_valid: bool,
+    pub issuer_active: bool,
+    pub currently_valid: bool,
+}
+
+async fn append_attestation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if !content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .eq_ignore_ascii_case("application/x-protobuf")
+    {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/x-protobuf",
+        ));
+    }
+
+    let attestation = proto::BatchAttestation::decode(body)
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid Protobuf attestation"))?;
+    validate_attestation(&attestation)?;
+    if !verify_attestation_signature(&attestation) {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "attestation signature is invalid",
+        ));
+    }
+
+    let issuer_key = hex::encode(&attestation.issuer_public_key);
+    let encoded = attestation.encode_to_vec();
+    let attestation_id = hex::encode(Sha256::digest(&encoded));
+    let mut tx = state.database.pool.begin().await?;
+
+    let active_query = format!(
+        "SELECT 1 FROM trusted_attestors WHERE public_key = {} AND active = {}",
+        state.database.kind.placeholder(1),
+        state.database.kind.active_value()
+    );
+    if sqlx::query(&active_query)
+        .bind(&issuer_key)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_none()
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "attestation issuer is not enrolled or has been revoked",
+        ));
+    }
+
+    let batch_query = format!(
+        "SELECT 1 FROM batches WHERE batch_id = {}",
+        state.database.kind.placeholder(1)
+    );
+    if sqlx::query(&batch_query)
+        .bind(&attestation.batch_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_none()
+    {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "batch not found"));
+    }
+
+    let existing_query = format!(
+        "SELECT attestation FROM batch_attestations WHERE attestation_id = {}",
+        state.database.kind.placeholder(1)
+    );
+    if let Some(row) = sqlx::query(&existing_query)
+        .bind(&attestation_id)
+        .fetch_optional(&mut *tx)
+        .await?
+    {
+        let existing: Vec<u8> = row.try_get("attestation").map_err(ApiError::from)?;
+        if existing == encoded {
+            tx.commit().await?;
+            return Ok(attestation_response(StatusCode::OK, attestation_id));
+        }
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "attestation identifier collision",
+        ));
+    }
+
+    let insert = format!(
+        "INSERT INTO batch_attestations (attestation_id, batch_id, claim_type, claim_value, evidence_sha256, evidence_uri, issuer_public_key, issued_at_unix, expires_at_unix, attestation) VALUES ({})",
+        state.database.kind.placeholders(10)
+    );
+    sqlx::query(&insert)
+        .bind(&attestation_id)
+        .bind(&attestation.batch_id)
+        .bind(&attestation.claim_type)
+        .bind(&attestation.claim_value)
+        .bind(&attestation.evidence_sha256)
+        .bind(&attestation.evidence_uri)
+        .bind(&issuer_key)
+        .bind(attestation.issued_at_unix)
+        .bind(attestation.expires_at_unix)
+        .bind(encoded)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    Ok(attestation_response(StatusCode::CREATED, attestation_id))
+}
+
+fn attestation_response(status: StatusCode, attestation_id: String) -> Response {
+    let response = proto::AppendAttestationResponse { attestation_id };
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/x-protobuf")],
+        response.encode_to_vec(),
+    )
+        .into_response()
+}
+
+async fn list_attestations(
+    State(state): State<AppState>,
+    Path(batch_id): Path<String>,
+    Query(query): Query<AttestationQuery>,
+) -> Result<Json<AttestationPage>, ApiError> {
+    validate_batch_id(&batch_id)?;
+    let after = query.after.unwrap_or_default();
+    let limit = query.limit.unwrap_or(100);
+    if after.len() > 64
+        || (!after.is_empty()
+            && (after.len() != 64
+                || after != after.to_ascii_lowercase()
+                || after.bytes().any(|byte| !byte.is_ascii_hexdigit())))
+        || !(1..=500).contains(&limit)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "after must be a SHA-256 id and limit must be between 1 and 500",
+        ));
+    }
+
+    let batch_query = format!(
+        "SELECT 1 FROM batches WHERE batch_id = {}",
+        state.database.kind.placeholder(1)
+    );
+    if sqlx::query(&batch_query)
+        .bind(&batch_id)
+        .fetch_optional(&state.database.pool)
+        .await?
+        .is_none()
+    {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "batch not found"));
+    }
+
+    let active = state.database.kind.active_value();
+    let query = format!(
+        "SELECT a.attestation_id, a.attestation, t.label AS issuer_label, CASE WHEN t.active = {active} THEN 1 ELSE 0 END AS issuer_active FROM batch_attestations a JOIN trusted_attestors t ON t.public_key = a.issuer_public_key WHERE a.batch_id = {} AND a.attestation_id > {} ORDER BY a.attestation_id LIMIT {}",
+        state.database.kind.placeholder(1),
+        state.database.kind.placeholder(2),
+        state.database.kind.placeholder(3)
+    );
+    let rows = sqlx::query(&query)
+        .bind(&batch_id)
+        .bind(&after)
+        .bind(i64::from(limit) + 1)
+        .fetch_all(&state.database.pool)
+        .await?;
+
+    let has_more = rows.len() > limit as usize;
+    let mut attestations = Vec::with_capacity(rows.len().min(limit as usize));
+    for row in rows.into_iter().take(limit as usize) {
+        let id: String = row.try_get("attestation_id").map_err(ApiError::from)?;
+        let encoded: Vec<u8> = row.try_get("attestation").map_err(ApiError::from)?;
+        let issuer_label: String = row.try_get("issuer_label").map_err(ApiError::from)?;
+        let issuer_active: i64 = row.try_get("issuer_active").map_err(ApiError::from)?;
+        let attestation = proto::BatchAttestation::decode(encoded.as_slice()).map_err(|error| {
+            tracing::error!(%error, attestation_id = %id, "stored attestation could not be decoded");
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "stored attestation could not be decoded",
+            )
+        })?;
+        let signature_valid = validate_attestation(&attestation).is_ok()
+            && verify_attestation_signature(&attestation)
+            && hex::encode(Sha256::digest(&encoded)) == id;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| {
+                tracing::error!(%error, "system clock is before Unix epoch");
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "system clock is invalid")
+            })?
+            .as_secs() as i64;
+        let active = issuer_active != 0;
+        let currently_valid = signature_valid
+            && active
+            && attestation.issued_at_unix <= now
+            && attestation.expires_at_unix > now;
+        attestations.push(VerifiedAttestation {
+            attestation_id: id,
+            claim_type: attestation.claim_type,
+            claim_value: attestation.claim_value,
+            issuer_label,
+            issuer_public_key: hex::encode(attestation.issuer_public_key),
+            evidence_sha256: attestation.evidence_sha256,
+            evidence_uri: attestation.evidence_uri,
+            issued_at_unix: attestation.issued_at_unix,
+            expires_at_unix: attestation.expires_at_unix,
+            signature_valid,
+            issuer_active: active,
+            currently_valid,
+        });
+    }
+    let next_after_id = has_more
+        .then(|| {
+            attestations
+                .last()
+                .map(|attestation| attestation.attestation_id.clone())
+        })
+        .flatten();
+
+    Ok(Json(AttestationPage {
+        batch_id,
+        attestations,
+        next_after_id,
+    }))
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct VerifyQuery {
     pub after: Option<i64>,
@@ -557,13 +1162,30 @@ async fn verify_batch(
         ));
     }
 
-    let mut rows = sqlx::query(
-        "SELECT sequence, checkpoint, event_hash FROM checkpoints WHERE batch_id = ? ORDER BY sequence",
-    )
-    .bind(&batch_id)
-    .fetch(&state.pool);
+    let batch_head_query = format!(
+        "SELECT head_sequence, head_hash FROM batches WHERE batch_id = {}",
+        state.database.kind.placeholder(1)
+    );
+    let batch_head = sqlx::query(&batch_head_query)
+        .bind(&batch_id)
+        .fetch_optional(&state.database.pool)
+        .await?;
+    let Some(batch_head) = batch_head else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "batch not found"));
+    };
+    let stored_head_sequence: i64 = batch_head
+        .try_get("head_sequence")
+        .map_err(ApiError::from)?;
+    let stored_head_hash: String = batch_head.try_get("head_hash").map_err(ApiError::from)?;
 
-    let mut exists = false;
+    let checkpoints_query = format!(
+        "SELECT sequence, checkpoint, event_hash FROM checkpoints WHERE batch_id = {} ORDER BY sequence",
+        state.database.kind.placeholder(1)
+    );
+    let mut rows = sqlx::query(&checkpoints_query)
+        .bind(&batch_id)
+        .fetch(&state.database.pool);
+
     let mut verified = true;
     let mut expected_sequence = 0_i64;
     let mut previous_hash = String::new();
@@ -573,7 +1195,6 @@ async fn verify_batch(
     let mut next_after_sequence = None;
 
     while let Some(row) = rows.try_next().await? {
-        exists = true;
         let stored_sequence: i64 = row.try_get("sequence").map_err(ApiError::from)?;
         let encoded: Vec<u8> = row.try_get("checkpoint").map_err(ApiError::from)?;
         let stored_hash: String = row.try_get("event_hash").map_err(ApiError::from)?;
@@ -624,15 +1245,15 @@ async fn verify_batch(
     }
     drop(rows);
 
-    if !exists {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "batch not found"));
-    }
+    verified &= head_sequence == stored_head_sequence
+        && head_hash == stored_head_hash
+        && stored_head_sequence >= 0;
 
     Ok(Json(BatchVerification {
         batch_id,
         verified,
-        head_sequence,
-        head_hash,
+        head_sequence: stored_head_sequence,
+        head_hash: stored_head_hash,
         checkpoints,
         next_after_sequence,
     }))
@@ -650,9 +1271,9 @@ mod tests {
     const ADMIN_TOKEN: &str = "test-admin-token-with-at-least-32-bytes";
 
     async fn test_state() -> AppState {
-        let pool = connect_database("sqlite::memory:").await.unwrap();
+        let database = connect_database("sqlite::memory:").await.unwrap();
         AppState {
-            pool,
+            database,
             admin_token: ADMIN_TOKEN.to_owned(),
         }
     }
@@ -713,6 +1334,43 @@ mod tests {
             State(state.clone()),
             headers,
             Bytes::from(checkpoint.encode_to_vec()),
+        )
+        .await
+    }
+
+    fn signed_attestation(signing_key: &SigningKey, claim_value: &str) -> proto::BatchAttestation {
+        let issued_at_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let mut attestation = proto::BatchAttestation {
+            batch_id: "honey-2026-001".to_owned(),
+            claim_type: "organic-certification".to_owned(),
+            claim_value: claim_value.to_owned(),
+            evidence_sha256: "00".repeat(32),
+            evidence_uri: String::new(),
+            issued_at_unix,
+            expires_at_unix: issued_at_unix + 3600,
+            issuer_public_key: Vec::new(),
+            signature: Vec::new(),
+        };
+        sign_attestation(&mut attestation, signing_key);
+        attestation
+    }
+
+    async fn submit_attestation(
+        state: &AppState,
+        attestation: proto::BatchAttestation,
+    ) -> Result<Response, ApiError> {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-protobuf"),
+        );
+        append_attestation(
+            State(state.clone()),
+            headers,
+            Bytes::from(attestation.encode_to_vec()),
         )
         .await
     }
@@ -839,7 +1497,6 @@ mod tests {
             append(&state, genesis).await.unwrap().status(),
             StatusCode::CREATED
         );
-
         let granted = grant_batch_signer(
             State(state.clone()),
             admin_headers(),
@@ -870,6 +1527,163 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attestation_signatures_retries_pagination_and_revocation_work() {
+        let state = test_state().await;
+        let producer = SigningKey::from_bytes(&[16; 32]);
+        let issuer = SigningKey::from_bytes(&[17; 32]);
+        register_test_signer(&state, &producer, "producer").await;
+        assert_eq!(
+            append(&state, signed_checkpoint(&producer, 0, String::new()))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+
+        assert_eq!(
+            register_attestor(
+                State(state.clone()),
+                admin_headers(),
+                Json(SignerRegistration {
+                    public_key: hex::encode(issuer.verifying_key().to_bytes()),
+                    label: "organic certifier".to_owned(),
+                }),
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::CREATED
+        );
+
+        let mut invalid = signed_attestation(&issuer, "verified");
+        invalid.claim_value = "tampered".to_owned();
+        assert_eq!(
+            submit_attestation(&state, invalid)
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+
+        let first = signed_attestation(&issuer, "verified");
+        let second = signed_attestation(&issuer, "verified with audit");
+        assert_eq!(
+            submit_attestation(&state, first.clone())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            submit_attestation(&state, first.clone())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            submit_attestation(&state, second).await.unwrap().status(),
+            StatusCode::CREATED
+        );
+
+        let Json(first_page) = list_attestations(
+            State(state.clone()),
+            Path("honey-2026-001".to_owned()),
+            Query(AttestationQuery {
+                after: None,
+                limit: Some(1),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first_page.attestations.len(), 1);
+        assert!(first_page.attestations[0].signature_valid);
+        assert!(first_page.attestations[0].issuer_active);
+        assert!(first_page.attestations[0].currently_valid);
+        let cursor = first_page.next_after_id.unwrap();
+
+        let Json(second_page) = list_attestations(
+            State(state.clone()),
+            Path("honey-2026-001".to_owned()),
+            Query(AttestationQuery {
+                after: Some(cursor),
+                limit: Some(1),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second_page.attestations.len(), 1);
+        assert!(second_page.next_after_id.is_none());
+
+        let issuer_key = hex::encode(issuer.verifying_key().to_bytes());
+        assert_eq!(
+            revoke_attestor(
+                State(state.clone()),
+                admin_headers(),
+                Path(issuer_key.clone()),
+            )
+            .await
+            .unwrap(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            submit_attestation(&state, signed_attestation(&issuer, "new claim"))
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+
+        let Json(revoked_page) = list_attestations(
+            State(state),
+            Path("honey-2026-001".to_owned()),
+            Query(AttestationQuery {
+                after: None,
+                limit: Some(10),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(revoked_page
+            .attestations
+            .iter()
+            .all(|attestation| !attestation.issuer_active && !attestation.currently_valid));
+    }
+
+    #[tokio::test]
+    async fn batch_head_tampering_is_detected_during_verification() {
+        let state = test_state().await;
+        let signer = SigningKey::from_bytes(&[18; 32]);
+        register_test_signer(&state, &signer, "producer").await;
+        assert_eq!(
+            append(&state, signed_checkpoint(&signer, 0, String::new()))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+
+        sqlx::query("UPDATE batches SET head_hash = ? WHERE batch_id = ?")
+            .bind("00".repeat(32))
+            .bind("honey-2026-001")
+            .execute(&state.database.pool)
+            .await
+            .unwrap();
+
+        let Json(result) = verify_batch(
+            State(state),
+            Path("honey-2026-001".to_owned()),
+            Query(VerifyQuery {
+                after: None,
+                limit: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!result.verified);
+    }
+
+    #[tokio::test]
     async fn admin_routes_reject_missing_or_invalid_tokens() {
         let state = test_state().await;
         let response = register_signer(
@@ -887,8 +1701,8 @@ mod tests {
 
     #[tokio::test]
     async fn http_api_registers_a_signer_appends_and_verifies_a_batch() {
-        let pool = connect_database("sqlite::memory:").await.unwrap();
-        let api = app(pool, ADMIN_TOKEN);
+        let database = connect_database("sqlite::memory:").await.unwrap();
+        let api = app(database, ADMIN_TOKEN);
         let signing_key = SigningKey::from_bytes(&[14; 32]);
         let public_key = hex::encode(signing_key.verifying_key().to_bytes());
 
@@ -974,5 +1788,70 @@ mod tests {
         let result: BatchVerification = serde_json::from_slice(&body).unwrap();
         assert!(result.verified);
         assert_eq!(result.checkpoints.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sqlite_backup_restores_a_verifiable_ledger() {
+        let directory = tempfile::tempdir().unwrap();
+        let source_path = directory.path().join("source.db");
+        let source_url = format!("sqlite://{}?mode=rwc", source_path.display());
+        let database = connect_database(&source_url).await.unwrap();
+        let state = AppState {
+            database: database.clone(),
+            admin_token: ADMIN_TOKEN.to_owned(),
+        };
+        let signer = SigningKey::from_bytes(&[15; 32]);
+        register_test_signer(&state, &signer, "producer").await;
+        let genesis = signed_checkpoint(&signer, 0, String::new());
+        assert_eq!(
+            append(&state, genesis).await.unwrap().status(),
+            StatusCode::CREATED
+        );
+        let source_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM batches")
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+        assert_eq!(source_count, 1);
+
+        let backup_path = directory.path().join("ledger-backup.db");
+        database.backup_sqlite(&backup_path).await.unwrap();
+        assert!(std::fs::metadata(&backup_path).unwrap().len() > 0);
+
+        let quoted_path = directory.path().join("ledger's-backup.db");
+        database.backup_sqlite(&quoted_path).await.unwrap();
+        assert!(std::fs::metadata(&quoted_path).unwrap().len() > 0);
+
+        let restored_url = format!("sqlite://{}?mode=rwc", backup_path.display());
+        let restored = connect_database(&restored_url).await.unwrap();
+        let restored_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM batches")
+            .fetch_one(&restored.pool)
+            .await
+            .unwrap();
+        assert_eq!(restored_count, 1);
+        let Json(result) = verify_batch(
+            State(AppState {
+                database: restored,
+                admin_token: ADMIN_TOKEN.to_owned(),
+            }),
+            Path("honey-2026-001".to_owned()),
+            Query(VerifyQuery {
+                after: None,
+                limit: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(result.verified);
+        assert_eq!(result.checkpoints.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sqlite_backup_rejects_an_in_memory_database() {
+        let database = connect_database("sqlite::memory:").await.unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let backup_path = directory.path().join("ledger-backup.db");
+
+        assert!(database.backup_sqlite(&backup_path).await.is_err());
+        assert!(!backup_path.exists());
     }
 }

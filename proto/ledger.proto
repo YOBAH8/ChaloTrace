@@ -27,3 +27,30 @@ message AppendCheckpointResponse {
   int64 sequence = 1;
   string event_hash = 2;
 }
+
+message BatchAttestation {
+  string batch_id = 1;
+  string claim_type = 2;
+  string claim_value = 3;
+  string evidence_sha256 = 4;
+  string evidence_uri = 5;
+  int64 issued_at_unix = 6;
+  int64 expires_at_unix = 7;
+  bytes issuer_public_key = 8;
+  bytes signature = 9;
+}
+
+message BatchAttestationSigningPayload {
+  string batch_id = 1;
+  string claim_type = 2;
+  string claim_value = 3;
+  string evidence_sha256 = 4;
+  string evidence_uri = 5;
+  int64 issued_at_unix = 6;
+  int64 expires_at_unix = 7;
+  bytes issuer_public_key = 8;
+}
+
+message AppendAttestationResponse {
+  string attestation_id = 1;
+}

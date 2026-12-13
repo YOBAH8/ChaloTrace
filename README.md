@@ -9,9 +9,10 @@ ChaloTrace is a self-hosted, low-bandwidth ledger foundation. Operators enroll s
 - Small binary Protocol Buffers over ordinary HTTP; no special client transport required.
 - Ed25519-signed events and a SHA-256-linked append-only history.
 - Operator-managed signer enrollment, revocation, and per-batch write access.
+- Issuer-signed, evidence-linked attestations with revocation-aware public verification.
 - Safe retry semantics for resubmitting the exact same event after an intermittent connection.
 - Bounded, cursor-paginated public verification with full-chain integrity checks.
-- SQLite persistence and automatic, versioned schema migrations.
+- SQLite persistence and automatic, versioned schema migrations; PostgreSQL migrations are included.
 - A reusable Rust client, key-generation example, health/readiness endpoints, and CI checks.
 
 ## Quick start
@@ -35,7 +36,7 @@ In a second terminal, load the same settings and generate a signing key pair:
 
 ```sh
 set -a; . ./.env; set +a
-cargo run --example generate_signer
+cargo run --example generate_signer -- ./producer.key
 ```
 
 Store the private key securely. Register its public key with the operator token:
@@ -51,11 +52,11 @@ Submit an initial event using the sample client:
 
 ```sh
 export CHALOTRACE_URL=http://127.0.0.1:8080
-export CHALOTRACE_SIGNING_KEY=<64-character-private-key-hex>
+export CHALOTRACE_SIGNING_KEY_FILE=./producer.key
 cargo run --example submit_checkpoint -- honey-2026-001 harvest "Central Province, Zambia"
 ```
 
-The sample prints an event hash. Verify the public batch history:
+The private key file is created without overwriting an existing file and with owner-only permissions on Unix. This file-based sample is for local evaluation; production mobile/web clients should use their platform secure keystore and implement the `CheckpointSigner` interface rather than expose key bytes to application code. The sample prints an event hash. Verify the public batch history:
 
 ```sh
 curl "http://127.0.0.1:8080/api/v1/verify/honey-2026-001"
@@ -67,10 +68,22 @@ Before a transporter can append, enroll that transporter's public key and grant 
 
 Add ChaloTrace as a dependency (path dependency while developing locally, or the published crate when available), then use `chalotrace::client::ChaloTraceClient`. Its `prepare_checkpoint`/`submit_checkpoint` methods support building and persisting signed events before network sync; `append_next` is a connected convenience method. The wire schema in [`proto/ledger.proto`](proto/ledger.proto) can also be generated for other languages and used with any HTTP client.
 
+## Backup and restore
+
+For file-backed SQLite installations, create a consistent backup while the service is running:
+
+```sh
+cargo run --example backup_sqlite -- ./chalo_trace-backup.db
+```
+
+The destination must not already exist. Verify restores regularly on a separate copy by stopping the service and starting it with `DATABASE_URL=sqlite://<backup-path>?mode=rwc`; do not test restoration over the live database. In-memory SQLite databases cannot be backed up with this command. See the [API guide](docs/api.md) for PostgreSQL backup/restore and operational guidance.
+
 ## Trust and deployment model
 
 This is a self-hosted cooperative API, not a permissionless network. Admins control signer enrollment and batch grants. A signature proves possession of a registered private key, not the signer's legal identity, GPS truth, or the ethical status of goods. Protect admin and signing keys, serve remote traffic over HTTPS, and back up the database.
 
-The service uses SQLite for a single installation. It is not designed for horizontal multi-writer scaling. `verified: true` checks all events currently stored, but a hash chain alone cannot detect deletion of its tail; publish signed head hashes to an independent audit channel when stronger tamper evidence is required.
+SQLite is intended for local and single-instance use. PostgreSQL support and migrations are provided for production deployments, but require validation against the target PostgreSQL version, configuration, workload, backup/restore process, and concurrency profile before use. The service is not designed for horizontal multi-writer scaling without that validation. `verified: true` checks all events currently stored, but a hash chain alone cannot detect deletion of its tail; publish signed head hashes to an independent audit channel when stronger tamper evidence is required.
+
+Issuer attestations prove that an enrolled key signed a claim with a particular evidence hash; they do not prove the issuer's real-world identity or the claim's truth. External identity and certification-provider integrations are not included.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) to work on the project and [SECURITY.md](SECURITY.md) for deployment/security guidance.

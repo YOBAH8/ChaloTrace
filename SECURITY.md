@@ -6,6 +6,11 @@ Do not report suspected vulnerabilities in public issues. Use GitHub's private v
 
 - Keep `CHALOTRACE_ADMIN_TOKEN` secret and use a distinct high-entropy value per installation.
 - Serve public deployments behind HTTPS; the service itself listens on plain HTTP.
-- Back up SQLite database files consistently and restrict filesystem access to the service account.
-- Private signing keys belong on client devices or in a key-management system, never in the ledger database.
-- A valid signature authenticates possession of a key, not the real-world identity, location, or ethical status of a shipment.
+- Restrict database credentials and filesystem access to the service account. Store database URLs with credentials outside source control.
+- Back up SQLite consistently with the provided backup example, or use `pg_dump` for PostgreSQL. Encrypt and store backups off-host, restrict access, and regularly test restores in an isolated environment.
+- Private signing keys belong in client OS keystores or hardware-backed key-management systems, never in the ledger database. The included key-file example is for local evaluation only.
+- Integrate a vetted identity or certification provider before treating issuer labels as real-world identities. A valid signature authenticates possession of a key, not the issuer's identity, location, or ethical status of goods.
+- PostgreSQL migrations are included, but deployment-specific migrations, concurrency behavior, backup/restore, load, and operational procedures must be validated before production use. The default automated suite runs only with SQLite.
+- Publish batch head hashes to an independent audit channel when protection against database-operator deletion or rollback is required; the service does not provide external anchoring.
+
+The project does not provide production OS-keystore/HSM adapters, TLS termination, identity verification, multi-instance coordination, or deployment-specific recovery guarantees. These must be designed and reviewed for each deployment.
