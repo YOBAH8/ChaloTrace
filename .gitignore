@@ -1,0 +1,5 @@
+/target
+/chalo_trace.db
+/chalo_trace.db-shm
+/chalo_trace.db-wal
+.env

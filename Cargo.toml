@@ -1,0 +1,22 @@
+[package]
+name = "chalotrace"
+version = "0.1.0"
+edition = "2021"
+description = "Low-bandwidth supply-chain provenance ledger"
+license = "MIT"
+
+[dependencies]
+axum = "0.8"
+ed25519-dalek = "2"
+hex = "0.4"
+prost = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+
+[build-dependencies]
+prost-build = "0.13"
+protoc-bin-vendored = "3"
+
