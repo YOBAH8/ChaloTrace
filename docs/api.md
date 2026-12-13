@@ -97,6 +97,17 @@ println!("sequence={}, hash={}", receipt.sequence, receipt.event_hash);
 
 `verified: true` means every event currently stored was signature-valid and internally linked. It does not prove that an event is truthful or that an operator did not remove the end of the chain. For stronger audit guarantees, periodically publish signed head hashes to independent storage or auditors.
 
+## Independent head anchoring
+
+Install the OpenTimestamps client with `python3 -m pip install opentimestamps-client`. The `anchor_heads` example creates a versioned Protobuf manifest of all current batch IDs, sequence numbers, and head hashes, then invokes the separately installed `ots` command to timestamp it:
+
+```sh
+cargo run --example anchor_heads -- ./daily-heads.pb
+ots verify ./daily-heads.pb.ots
+```
+
+The manifest is written with create-new semantics so an existing snapshot is never overwritten. The OpenTimestamps calendar receives a commitment digest rather than the manifest contents; however, keep the manifest itself private if batch identifiers or operational metadata are sensitive. Store both the manifest and proof in independent, access-controlled storage. Pending proofs may require blockchain confirmation and later upgrading before final verification. A valid proof shows that this exact manifest existed by the timestamped block; it does not prove the correctness or origin of its claims. Schedule the command according to your operational cadence; the service does not run an automatic anchoring worker.
+
 ## Status and limits
 
 - `GET /healthz`: process liveness.
@@ -112,6 +123,15 @@ SQLite is the default for local and single-instance use. PostgreSQL URLs are als
 For file-backed SQLite, run a consistent online backup with `cargo run --example backup_sqlite -- ./chalo_trace-backup.db`. The destination must be new; in-memory SQLite cannot be backed up by this command. To test restoration, stop the service and point a separate test instance at the backup file. Do not overwrite or restore on top of the live database.
 
 For PostgreSQL, use the PostgreSQL tools for consistent backups, such as `pg_dump --format=custom --file=chalotrace.dump "$DATABASE_URL"`. Restore into a newly created, isolated database with `pg_restore --dbname="$RESTORE_DATABASE_URL" chalotrace.dump`, then start a test instance against that database and verify representative batches. Store backups encrypted and off-host, restrict access, and run restore drills regularly. Do not run restore commands against the live production database.
+
+An opt-in PostgreSQL integration test covers migrations, concurrent appends, and verification. Point `CHALOTRACE_TEST_POSTGRES_URL` at a dedicated disposable database and run:
+
+```sh
+CHALOTRACE_TEST_POSTGRES_URL=postgres://.../chalotrace_test \
+  cargo test --test postgres_integration -- --ignored
+```
+
+The test inserts a unique batch and signer and does not delete them. Use a throwaway database, not production. The default CI suite does not provision PostgreSQL and therefore does not run this test.
 
 ### Bounded verification load check
 

@@ -8,6 +8,13 @@ repository = "https://github.com/YOBAH8/ChaloTrace"
 keywords = ["supply-chain", "provenance", "ledger", "protobuf"]
 categories = ["web-programming::http-server"]
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+mobile-bindings = ["dep:uniffi"]
+
 [dependencies]
 axum = "0.8"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
@@ -27,6 +34,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tower-http = { version = "0.6", features = ["timeout", "trace"] }
 tower = { version = "0.5", features = ["util"] }
+uniffi = { version = "0.33", default-features = false, features = ["cli", "macro-scaffolding"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -34,4 +42,9 @@ tempfile = "3"
 [build-dependencies]
 prost-build = "0.13"
 protoc-bin-vendored = "3"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+required-features = ["mobile-bindings"]
 

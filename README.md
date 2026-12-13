@@ -10,6 +10,7 @@ ChaloTrace is a self-hosted, low-bandwidth ledger foundation. Operators enroll s
 - Ed25519-signed events and a SHA-256-linked append-only history.
 - Operator-managed signer enrollment, revocation, and per-batch write access.
 - Issuer-signed, evidence-linked attestations with revocation-aware public verification.
+- Exportable ledger-head manifests for independent OpenTimestamps anchoring.
 - Safe retry semantics for resubmitting the exact same event after an intermittent connection.
 - Bounded, cursor-paginated public verification with full-chain integrity checks.
 - SQLite persistence and automatic, versioned schema migrations; PostgreSQL migrations are included.
@@ -78,11 +79,22 @@ cargo run --example backup_sqlite -- ./chalo_trace-backup.db
 
 The destination must not already exist. Verify restores regularly on a separate copy by stopping the service and starting it with `DATABASE_URL=sqlite://<backup-path>?mode=rwc`; do not test restoration over the live database. In-memory SQLite databases cannot be backed up with this command. See the [API guide](docs/api.md) for PostgreSQL backup/restore and operational guidance.
 
+## Independent ledger-head timestamping
+
+Install the OpenTimestamps client separately (`python3 -m pip install opentimestamps-client`), then periodically export and timestamp a manifest containing every batch's current head:
+
+```sh
+cargo run --example anchor_heads -- ./daily-heads.pb
+ots verify ./daily-heads.pb.ots
+```
+
+Keep the manifest and `.ots` proof in independent, access-controlled storage. The timestamp commits to the exact manifest but does not prove that the underlying claims are true or identify the operator. See [mobile integration](mobile/README.md) for platform keystore signing.
+
 ## Trust and deployment model
 
 This is a self-hosted cooperative API, not a permissionless network. Admins control signer enrollment and batch grants. A signature proves possession of a registered private key, not the signer's legal identity, GPS truth, or the ethical status of goods. Protect admin and signing keys, serve remote traffic over HTTPS, and back up the database.
 
-SQLite is intended for local and single-instance use. PostgreSQL support and migrations are provided for production deployments, but require validation against the target PostgreSQL version, configuration, workload, backup/restore process, and concurrency profile before use. The service is not designed for horizontal multi-writer scaling without that validation. `verified: true` checks all events currently stored, but a hash chain alone cannot detect deletion of its tail; publish signed head hashes to an independent audit channel when stronger tamper evidence is required.
+SQLite is intended for local and single-instance use. PostgreSQL support and migrations are provided for production deployments, but require validation against the target PostgreSQL version, configuration, workload, backup/restore process, and concurrency profile before use. The service is not designed for horizontal multi-writer scaling without that validation. `verified: true` checks all events currently stored, but a hash chain alone cannot detect deletion of its tail; periodically anchor and retain head manifests with an independent timestamp service to detect later rollback or deletion.
 
 Issuer attestations prove that an enrolled key signed a claim with a particular evidence hash; they do not prove the issuer's real-world identity or the claim's truth. External identity and certification-provider integrations are not included.
 

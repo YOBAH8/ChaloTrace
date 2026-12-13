@@ -54,3 +54,15 @@ message BatchAttestationSigningPayload {
 message AppendAttestationResponse {
   string attestation_id = 1;
 }
+
+message LedgerHeadManifest {
+  uint32 format_version = 1;
+  int64 generated_at_unix = 2;
+  repeated AnchoredBatchHead heads = 3;
+}
+
+message AnchoredBatchHead {
+  string batch_id = 1;
+  int64 sequence = 2;
+  string head_hash = 3;
+}

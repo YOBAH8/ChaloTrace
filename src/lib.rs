@@ -31,6 +31,12 @@ pub mod proto {
 
 pub mod client;
 
+#[cfg(feature = "mobile-bindings")]
+uniffi::setup_scaffolding!();
+
+#[cfg(feature = "mobile-bindings")]
+pub mod mobile;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DatabaseKind {
     Sqlite,
@@ -143,6 +149,104 @@ impl LedgerDatabase {
         self.kind == DatabaseKind::Postgres
     }
 
+    pub async fn create_head_manifest(&self) -> Result<Vec<u8>, sqlx::Error> {
+        let query = "SELECT b.batch_id, b.head_sequence, b.head_hash, c.sequence AS checkpoint_sequence, c.checkpoint, c.event_hash FROM batches b LEFT JOIN checkpoints c ON c.batch_id = b.batch_id ORDER BY b.batch_id, c.sequence";
+        let mut rows = sqlx::query(query).fetch(&self.pool);
+        let mut heads = Vec::new();
+        let mut batch_id = None::<String>;
+        let mut stored_head_sequence = -1_i64;
+        let mut stored_head_hash = String::new();
+        let mut expected_sequence = 0_i64;
+        let mut actual_head_sequence = -1_i64;
+        let mut actual_head_hash = String::new();
+        let mut previous_hash = String::new();
+
+        while let Some(row) = rows.try_next().await? {
+            let row_batch_id: String = row.try_get("batch_id")?;
+            if batch_id.as_deref() != Some(row_batch_id.as_str()) {
+                if let Some(previous_batch_id) = batch_id.take() {
+                    validate_anchor_head(
+                        &previous_batch_id,
+                        stored_head_sequence,
+                        &stored_head_hash,
+                        expected_sequence,
+                        actual_head_sequence,
+                        &actual_head_hash,
+                    )?;
+                    heads.push(proto::AnchoredBatchHead {
+                        batch_id: previous_batch_id,
+                        sequence: actual_head_sequence,
+                        head_hash: std::mem::take(&mut actual_head_hash),
+                    });
+                }
+                batch_id = Some(row_batch_id.clone());
+                stored_head_sequence = row.try_get("head_sequence")?;
+                stored_head_hash = row.try_get("head_hash")?;
+                expected_sequence = 0;
+                actual_head_sequence = -1;
+                actual_head_hash.clear();
+                previous_hash.clear();
+            }
+
+            let Some(sequence) = row.try_get::<Option<i64>, _>("checkpoint_sequence")? else {
+                continue;
+            };
+            let encoded: Vec<u8> = row.try_get("checkpoint")?;
+            let stored_event_hash: String = row.try_get("event_hash")?;
+            let checkpoint = proto::Checkpoint::decode(encoded.as_slice())
+                .map_err(|_| invalid_anchor_head(&row_batch_id))?;
+            let calculated_hash = hex::encode(Sha256::digest(&encoded));
+            let valid = checkpoint.batch_id == row_batch_id
+                && checkpoint.sequence == sequence
+                && sequence == expected_sequence
+                && checkpoint.previous_hash == previous_hash
+                && validate_checkpoint(&checkpoint).is_ok()
+                && verify_signature(&checkpoint)
+                && calculated_hash == stored_event_hash;
+            if !valid {
+                return Err(invalid_anchor_head(&row_batch_id));
+            }
+
+            expected_sequence = expected_sequence
+                .checked_add(1)
+                .ok_or_else(|| invalid_anchor_head(&row_batch_id))?;
+            actual_head_sequence = sequence;
+            actual_head_hash = calculated_hash.clone();
+            previous_hash = calculated_hash;
+        }
+
+        if let Some(batch_id) = batch_id {
+            validate_anchor_head(
+                &batch_id,
+                stored_head_sequence,
+                &stored_head_hash,
+                expected_sequence,
+                actual_head_sequence,
+                &actual_head_hash,
+            )?;
+            heads.push(proto::AnchoredBatchHead {
+                batch_id,
+                sequence: actual_head_sequence,
+                head_hash: actual_head_hash,
+            });
+        }
+
+        let generated_at_unix = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|error| sqlx::Error::Configuration(error.to_string().into()))?
+                .as_secs(),
+        )
+        .map_err(|error| sqlx::Error::Configuration(error.to_string().into()))?;
+
+        Ok(proto::LedgerHeadManifest {
+            format_version: 1,
+            generated_at_unix,
+            heads,
+        }
+        .encode_to_vec())
+    }
+
     pub async fn backup_sqlite(&self, destination: &FsPath) -> Result<(), sqlx::Error> {
         if self.kind != DatabaseKind::Sqlite {
             return Err(sqlx::Error::Configuration(
@@ -171,6 +275,30 @@ impl LedgerDatabase {
         sqlx::query(&query).execute(&self.pool).await?;
         Ok(())
     }
+}
+
+fn validate_anchor_head(
+    batch_id: &str,
+    stored_sequence: i64,
+    stored_hash: &str,
+    expected_sequence: i64,
+    actual_sequence: i64,
+    actual_hash: &str,
+) -> Result<(), sqlx::Error> {
+    if stored_sequence < 0
+        || actual_sequence != stored_sequence
+        || expected_sequence != stored_sequence.saturating_add(1)
+        || actual_hash != stored_hash
+    {
+        return Err(invalid_anchor_head(batch_id));
+    }
+    Ok(())
+}
+
+fn invalid_anchor_head(batch_id: &str) -> sqlx::Error {
+    sqlx::Error::Configuration(
+        format!("cannot anchor batch {batch_id}: stored history failed integrity checks").into(),
+    )
 }
 
 impl DatabaseKind {
@@ -1663,12 +1791,28 @@ mod tests {
             StatusCode::CREATED
         );
 
+        let manifest = proto::LedgerHeadManifest::decode(
+            state
+                .database
+                .create_head_manifest()
+                .await
+                .unwrap()
+                .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(manifest.format_version, 1);
+        assert!(manifest.generated_at_unix > 0);
+        assert_eq!(manifest.heads.len(), 1);
+        assert_eq!(manifest.heads[0].batch_id, "honey-2026-001");
+        assert_eq!(manifest.heads[0].sequence, 0);
+
         sqlx::query("UPDATE batches SET head_hash = ? WHERE batch_id = ?")
             .bind("00".repeat(32))
             .bind("honey-2026-001")
             .execute(&state.database.pool)
             .await
             .unwrap();
+        assert!(state.database.create_head_manifest().await.is_err());
 
         let Json(result) = verify_batch(
             State(state),
@@ -1681,6 +1825,43 @@ mod tests {
         .await
         .unwrap();
         assert!(!result.verified);
+    }
+
+    #[tokio::test]
+    async fn head_manifest_contains_each_verified_batch_in_order() {
+        let state = test_state().await;
+        let honey_signer = SigningKey::from_bytes(&[26; 32]);
+        let coffee_signer = SigningKey::from_bytes(&[27; 32]);
+        register_test_signer(&state, &honey_signer, "honey producer").await;
+        register_test_signer(&state, &coffee_signer, "coffee producer").await;
+        assert_eq!(
+            append(&state, signed_checkpoint(&honey_signer, 0, String::new()),)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+        let mut coffee_genesis = signed_checkpoint(&coffee_signer, 0, String::new());
+        coffee_genesis.batch_id = "coffee-2026-002".to_owned();
+        sign_checkpoint(&mut coffee_genesis, &coffee_signer);
+        assert_eq!(
+            append(&state, coffee_genesis).await.unwrap().status(),
+            StatusCode::CREATED
+        );
+
+        let manifest = proto::LedgerHeadManifest::decode(
+            state
+                .database
+                .create_head_manifest()
+                .await
+                .unwrap()
+                .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(manifest.heads.len(), 2);
+        assert_eq!(manifest.heads[0].batch_id, "coffee-2026-002");
+        assert_eq!(manifest.heads[1].batch_id, "honey-2026-001");
+        assert!(manifest.heads.iter().all(|head| head.sequence == 0));
     }
 
     #[tokio::test]
